@@ -1,438 +1,574 @@
-"""media v1 HTTP routes installed onto the engine app via a create_app hook."""
+"""Cluster-entry-shaped HTTP facade (minimax_h3 @ :8000/minimax_h3 parity).
+
+2026-11-19 rewrite: mirrors the ray cluster ingress API shape —
+POST /generate (MinimaxH3Request), GET /{job_id}/status (3 fields),
+GET /{job_id} (completed envelope + latent object, 410/202/404 semantics),
+GET /health (2 fields). Internal pipeline is the simplest local
+implementation: asset downloads -> engine-native /v1/videos over localhost
+self-HTTP -> poll -> serve artifacts from local disk via /files/... urls.
+Media-v1 facade is retired; backups: *.bak_clustermode (media+auth version).
+API key middleware (local addition) is retained.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import logging
 import os
+import re
 import secrets
+import shutil
+import tempfile
 import time
-from typing import Any
+import uuid
+from typing import Any, Optional
 
-from fastapi import APIRouter
-from fastapi.requests import Request
+import requests as _requests
+from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
+from pydantic import BaseModel, Field, ValidationError
 
 from . import capabilities as caps
-from . import registry
-from .mapping import to_engine_payload
-from .validation import validate_request
 
-media_router = APIRouter()
+cluster_router = APIRouter()
 
-_ERROR_TYPE_BY_ENGINE_MARKERS = (
-    "must be",
-    "required",
-    "not supported",
-    "not served",
-    "invalid",
+# ── Models (ported from ray-deployment/minimax_h3/deploy.py, pydantic v2) ──
+
+
+class TargetConfig(BaseModel):
+    short_edge: int = Field(768, description="Short edge of output video（H3 仅支持 768）")
+    aspect_ratio: str = Field("16:9", description="Aspect ratio (e.g., 16:9)")
+    duration_seconds: int = Field(5, description="Video duration in seconds (5-15)")
+
+
+class Condition(BaseModel):
+    type: str = Field("image", description="Condition type: image, video, audio, or video_audio")
+    role: str = Field("reference", description="Condition role: reference")
+    uri: str = Field(..., description="Reference file URL (image/video/audio)")
+
+
+class H3ContinuationSpec(BaseModel):
+    """Latent continuation input (protocol h3-native-av-state/v1): the previous
+    segment's exported latent tail anchors the head of this video's target rows.
+    The bundle is downloaded to a replica-local temp file before the sglang call."""
+
+    state_url: str = Field(..., description="URL of the .state.safetensors bundle")
+    state_sha256: Optional[str] = Field(None, description="Optional sha256 hex digest of the bundle")
+    state_manifest_url: Optional[str] = Field(None, description="Companion manifest URL; defaults to the state URL with .manifest.json suffix")
+    anchor_latent_frames: int = Field(..., ge=1, description="Number of latent frames to anchor at the head")
+    anchored_timestep: Optional[float] = Field(None, ge=0.0, le=1.0, description="Optional anchoring timestep")
+
+
+def download_continuation_bundle(cont, temp_files):
+    """Stage both files required by state_export loader before invoking GPU work."""
+    from urllib.parse import urlsplit, urlunsplit
+    parts = urlsplit(cont.state_url)
+    if parts.scheme not in {"http", "https"} or not parts.path.endswith(".safetensors"):
+        raise ValueError("LATENT_INVALID: expected an HTTP safetensors URL")
+    manifest_url = cont.state_manifest_url or urlunsplit(parts._replace(
+        path=parts.path[:-len(".safetensors")] + ".manifest.json"))
+    manifest_response = _requests.get(manifest_url, timeout=caps.DOWNLOAD_TIMEOUT_S)
+    manifest_response.raise_for_status()
+    if len(manifest_response.content) > 1024 * 1024:
+        raise ValueError("LATENT_INVALID: manifest too large")
+    manifest = manifest_response.json()
+    if manifest.get("protocol") != "h3-native-av-state/v1":
+        raise ValueError("LATENT_INVALID: unsupported manifest protocol")
+    response = _requests.get(cont.state_url, timeout=caps.DOWNLOAD_TIMEOUT_S)
+    response.raise_for_status()
+    if cont.state_sha256 and hashlib.sha256(response.content).hexdigest() != cont.state_sha256.strip().lower():
+        raise ValueError("LATENT_INVALID: state sha256 mismatch")
+    fd, state_path = tempfile.mkstemp(prefix="h3_state_", suffix=".safetensors")
+    manifest_path = os.path.splitext(state_path)[0] + ".manifest.json"
+    temp_files.extend([state_path, manifest_path])
+    with os.fdopen(fd, "wb") as output:
+        output.write(response.content)
+    with open(manifest_path, "w", encoding="utf-8") as output:
+        json.dump(manifest, output)
+    return {"state_path": state_path, "anchor_latent_frames": cont.anchor_latent_frames}
+
+
+_EXT_WHITELIST = {
+    "image": (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".jpg"),
+    "video": (".mp4", ".mov", ".avi", ".mkv", ".webm", ".mp4"),
+    "video_audio": (".mp4", ".mov", ".avi", ".mkv", ".webm", ".mp4"),
+    "audio": (".mp3", ".wav", ".flac", ".aac", ".ogg", ".mp3"),
+}
+
+
+def _download_conditions(conditions, temp_files: list) -> list[dict]:
+    """Download reference uri's to local temp files; the engine only accepts
+    local paths. Extension whitelist mirrors the ray replica worker."""
+    out: list[dict] = []
+    for c in conditions:
+        if c.role != "reference" or c.type not in (
+            "image", "video", "audio", "video_audio"
+        ):
+            continue
+        resp = _requests.get(c.uri, timeout=caps.DOWNLOAD_TIMEOUT_S)
+        resp.raise_for_status()
+        ext = os.path.splitext(c.uri.split("?")[0])[1].lower()
+        if ext not in _EXT_WHITELIST.get(c.type, ()):
+            ext = _EXT_WHITELIST[c.type][-1]
+        fd, path = tempfile.mkstemp(prefix=f"h3_{c.type}_", suffix=ext)
+        with os.fdopen(fd, "wb") as f:
+            f.write(resp.content)
+        temp_files.append(path)
+        out.append({"type": c.type, "uri": path, "role": c.role})
+    return out
+
+
+_REQUEST_FIELDS = frozenset(
+    {
+        "task",
+        "prompt",
+        "target",
+        "conditions",
+        "quality",
+        "seed",
+        "export_state",
+        "h3_continuation",
+    }
 )
 
 
-def _error_body(type_: str, message: str, **extra: Any) -> dict[str, Any]:
-    error: dict[str, Any] = {"type": type_, "message": message}
-    error.update({k: v for k, v in extra.items() if v is not None})
-    return {"error": error}
+class MinimaxH3Request(BaseModel):
+    # Unknown root fields are deleted explicitly in the /generate handler
+    # (dropped keys logged) — no pydantic extra config, no silent pass-through.
+
+    task: str = Field("ref2va", description="Task type: ref2va")
+    prompt: str = Field("", description="Text prompt")
+    target: TargetConfig = Field(default_factory=TargetConfig)
+    conditions: list[Condition] = Field(default_factory=list, description="Reference conditions")
+    quality: str = Field("high", description="Quality mode")
+    seed: Optional[int] = Field(None, description="Random seed for reproducibility")
+    # Latent state export / continuation（缺省全关：不传则行为与旧版逐字节一致）
+    export_state: bool = Field(False, description="Export the final pre-decode latent bundle alongside the video")
+    h3_continuation: Optional[H3ContinuationSpec] = Field(None, description="Latent continuation anchor from a previous segment")
+
+    def validate_conditions(self) -> None:
+        """Validate conditions according to official H3 Ref2VA constraints.
+
+        Official H3-Base-Ref2VA Omni-reference mode supports:
+        - Images: ≤ 9 images
+        - Videos: ≤ 3 clips; each 2–15 seconds; total ≤ 15 seconds
+        - Audio: ≤ 3 clips; must accompany image/video; each 2–15 seconds; total ≤ 15 seconds
+        - Mixed: Max 12 files across all input types
+        """
+        if not self.conditions:
+            return
+        image_count = sum(1 for c in self.conditions if c.type == "image")
+        video_count = sum(1 for c in self.conditions if c.type in ("video", "video_audio"))
+        audio_count = sum(1 for c in self.conditions if c.type == "audio")
+        total_count = len(self.conditions)
+        if image_count > 9:
+            raise ValueError(f"Maximum 9 images allowed, got {image_count}")
+        if video_count > 3:
+            raise ValueError(f"Maximum 3 video clips allowed, got {video_count}")
+        if audio_count > 3:
+            raise ValueError(f"Maximum 3 audio clips allowed, got {audio_count}")
+        if total_count > 12:
+            raise ValueError(f"Maximum 12 files allowed across all types, got {total_count}")
+        if audio_count > 0 and image_count == 0 and video_count == 0:
+            raise ValueError("Audio input must accompany image or video input")
 
 
-def _validation_body(message: str, errors: list[dict]) -> dict[str, Any]:
-    return {"error": "validation_error", "message": message, "errors": errors}
+# ── In-memory job store (jobs are lost on restart; artifacts swept after TTL) ──
+
+JOBS: dict[str, dict[str, Any]] = {}
+_BG_TASKS: set[asyncio.Task] = set()
+
+_TERMINAL_OK = {"completed", "succeeded"}
+_TERMINAL_BAD = {"failed", "error", "cancelled", "canceled"}
 
 
-def _video_api():
-    from sglang.multimodal_gen.runtime.entrypoints.openai import video_api
-
-    return video_api
-
-
-async def _engine_raw(engine_id: str | None) -> dict[str, Any] | None:
-    if not engine_id:
-        return None
-    return await _video_api().VIDEO_STORE.get(engine_id)
+def _self_headers() -> dict[str, str]:
+    if caps.API_KEY:
+        return {"Authorization": f"Bearer {caps.API_KEY}"}
+    return {}
 
 
-def _engine_status(raw: dict[str, Any] | None) -> str:
-    if not raw:
-        return "queued"
-    status = raw.get("status")
-    if status in {"completed", "failed", "cancelled"}:
-        return str(status)
-    return "running"
+def _sha256_file(path: str) -> tuple[str, int]:
+    h = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
 
 
-def _classify_error(message: str) -> str:
-    lowered = message.lower()
-    if any(marker in lowered for marker in _ERROR_TYPE_BY_ENGINE_MARKERS):
-        return "user_error"
-    return "internal_error"
+async def _run_job(job_id: str, req: MinimaxH3Request) -> None:
+    job = JOBS.get(job_id)
+    if job is None:
+        return
+    job["status"] = "running"
+    t0 = time.time()
+    temp_files: list[str] = []
+    try:
+        conditions = await asyncio.to_thread(
+            _download_conditions, req.conditions, temp_files)
+        if not conditions:
+            raise ValueError(
+                "task ref2va requires at least one image/video/audio reference "
+                "condition (this engine has no t2va partition)")
+        cont = None
+        if req.h3_continuation is not None:
+            cont = await asyncio.to_thread(
+                download_continuation_bundle, req.h3_continuation, temp_files)
+            if req.h3_continuation.anchored_timestep is not None:
+                cont["anchored_timestep"] = req.h3_continuation.anchored_timestep
 
-
-def _stage_for(status: str) -> str:
-    if status == "completed":
-        return "done"
-    return "generating"
-
-
-def _translate_status(job: registry.MediaJob, raw: dict[str, Any] | None) -> dict[str, Any]:
-    raw = raw or {}
-    engine_status = _engine_status(raw)
-    if job.cancelled:
-        status = "cancelled"
-    else:
-        status = engine_status
-    created_at = float(raw.get("created_at") or job.created_at)
-    completed_at = raw.get("completed_at")
-    completed_at = float(completed_at) if completed_at else None
-    elapsed = (completed_at or time.time()) - created_at
-    body: dict[str, Any] = {
-        "job_id": job.job_id,
-        "status": status,
-        "model": job.model,
-        "background": job.background,
-        "created_at": created_at,
-        "started_at": None,
-        "completed_at": completed_at,
-        "elapsed_s": round(elapsed, 3),
-        "stage": _stage_for(status),
-        "progress": 1.0 if status == "completed" else None,
-    }
-    if status == "failed":
-        message = "generation failed"
-        error_field = (raw or {}).get("error")
-        if isinstance(error_field, dict):
-            message = str(error_field.get("message") or message)
-        elif error_field:
-            message = str(error_field)
-        body["error"] = {
-            "type": _classify_error(message),
-            "message": message,
-            "stage": "generating",
-            "upstream_task_id": job.engine_id,
+        out_dir = os.path.join(caps.OUT_ROOT, job_id)
+        os.makedirs(out_dir, exist_ok=True)
+        payload: dict[str, Any] = {
+            "task": "ref2va",
+            "prompt": req.prompt,
+            "target": req.target.model_dump(),
+            "conditions": conditions,
+            "num_inference_steps": caps.STEPS,
+            "minimax_h3_sampler": caps.SAMPLER,
+            "minimax_h3_sigmas": {"video": list(caps.SIGMAS)},
+            "output_path": out_dir + "/",
+            "output_mode": "decoded_files",
         }
-    return body
+        if req.seed is not None:
+            payload["seed"] = req.seed
+        if req.export_state:
+            payload["export_state"] = True
+        if cont:
+            payload["h3_continuation"] = cont
 
-
-async def _wait_terminal(
-    job: registry.MediaJob, wait_s: float
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    deadline = time.monotonic() + max(0.0, wait_s)
-    while True:
-        raw = await _engine_raw(job.engine_id)
-        body = _translate_status(job, raw)
-        if body["status"] in {"completed", "failed", "cancelled"}:
-            return body, raw
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None, raw
-        await asyncio.sleep(min(0.5, remaining))
-
-
-def _result_envelope(
-    job: registry.MediaJob, raw: dict[str, Any], base_url: str
-) -> dict[str, Any]:
-    raw = raw or {}
-    created_at = float(raw.get("created_at") or job.created_at)
-    completed_at = float(raw.get("completed_at") or time.time())
-    artifact: dict[str, Any] = {
-        "type": "video",
-        "url": f"{base_url}media/{job.job_id}/artifact.mp4",
-        "mime_type": "video/mp4",
-    }
-    seed = raw.get("seed")
-    if isinstance(seed, int) and not isinstance(seed, bool):
-        artifact["seed"] = seed
-    file_paths = raw.get("file_paths") or []
-    if file_paths and file_paths[0] and os.path.exists(file_paths[0]):
-        artifact["size_bytes"] = os.path.getsize(file_paths[0])
-    artifact["expires_at"] = completed_at + caps.ARTIFACT_TTL_S
-    return {
-        "job_id": job.job_id,
-        "status": "completed",
-        "model": job.model,
-        "batch": 1,
-        "artifacts": [artifact],
-        "created_at": created_at,
-        "completed_at": completed_at,
-        "elapsed_s": round(completed_at - created_at, 3),
-    }
-
-
-@media_router.post("/generate")
-async def media_generate(request: Request):
-    content_type = request.headers.get("content-type", "").lower()
-    if "application/json" not in content_type:
-        return JSONResponse(
-            status_code=422,
-            content=_validation_body(
-                "content-type must be application/json",
-                [{"loc": ["header", "content-type"], "msg": "expected application/json", "type": "value_error"}],
-            ),
+        # submit to our own engine via native /v1/videos (behind auth)
+        submit = await asyncio.to_thread(
+            _requests.post,
+            f"{caps.ENGINE_BASE}/v1/videos",
+            json=payload,
+            headers=_self_headers(),
+            timeout=caps.SUBMIT_TIMEOUT_S,
         )
-    raw_body = await request.body()
-    try:
-        body = json.loads(raw_body)
-    except (ValueError, UnicodeDecodeError):
-        return JSONResponse(
-            status_code=422,
-            content=_validation_body(
-                "request body is not valid JSON",
-                [{"loc": ["body"], "msg": "invalid JSON", "type": "json_invalid"}],
-            ),
-        )
-    if not isinstance(body, dict):
-        return JSONResponse(
-            status_code=422,
-            content=_validation_body(
-                "request body must be a JSON object",
-                [{"loc": ["body"], "msg": "expected object", "type": "model_type"}],
-            ),
-        )
+        submit.raise_for_status()
+        engine_id = submit.json().get("id")
+        if not engine_id:
+            raise RuntimeError(f"no id in engine response: {submit.json()}")
+        job["engine_id"] = engine_id
 
-    normalized, errors = validate_request(body)
-    if errors:
-        return JSONResponse(
-            status_code=422, content=_validation_body("request validation failed", errors)
-        )
+        # poll engine until terminal (replica formula: duration*150 + 900s)
+        max_wait = req.target.duration_seconds * caps.POLL_RATE_S_PER_S + caps.POLL_BASE_S
+        deadline = time.monotonic() + max_wait
+        body: dict[str, Any] = {}
+        while True:
+            try:
+                poll = await asyncio.to_thread(
+                    _requests.get,
+                    f"{caps.ENGINE_BASE}/v1/videos/{engine_id}",
+                    headers=_self_headers(),
+                    timeout=60,
+                )
+                poll.raise_for_status()
+                body = poll.json()
+            except Exception:
+                body = {}
+            status = str(body.get("status") or "")
+            if status in _TERMINAL_OK:
+                break
+            if status in _TERMINAL_BAD:
+                raise RuntimeError(str(body.get("error") or f"engine job {status}"))
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"engine job not terminal within {max_wait:.0f}s (status={status})")
+            await asyncio.sleep(caps.POLL_INTERVAL_S)
 
-    job_id = normalized.get("job_id") or secrets.token_hex(16)
-    if registry.exists(job_id):
-        return JSONResponse(
-            status_code=409,
-            content=_error_body("user_error", f"job_id {job_id} already exists", status_code=409),
-        )
+        file_path = body.get("file_path") or (body.get("file_paths") or [None])[0]
+        if not file_path:
+            raise RuntimeError(f"no file_path in engine response: {body}")
+        for _ in range(10):
+            if os.path.isfile(file_path):
+                break
+            await asyncio.sleep(1.0)
+        if not os.path.isfile(file_path):
+            raise RuntimeError(f"engine reported completion but file missing: {file_path}")
+        job["file_path"] = file_path
 
-    model = normalized.get("model") or caps.service_models()[0]
-    background = normalized.get("background", caps.DEFAULT_BACKGROUND)
-    registry.create(job_id, model=model, background=background)
+        # latent artifacts live next to the mp4 (written at decode entry)
+        if req.export_state:
+            base_out = os.path.splitext(file_path)[0]
+            spath = base_out + ".state.safetensors"
+            mpath = base_out + ".state.manifest.json"
+            for _ in range(30):
+                if os.path.isfile(spath) and os.path.isfile(mpath):
+                    break
+                await asyncio.sleep(2.0)
+            if os.path.isfile(spath) and os.path.isfile(mpath):
+                sha, nbytes = await asyncio.to_thread(_sha256_file, spath)
+                try:
+                    with open(mpath, encoding="utf-8") as f:
+                        manifest = json.load(f)
+                    protocol = manifest.get("protocol", "")
+                    shape = (manifest.get("tensor_spec", {})
+                             .get("video.latent", {}).get("shape"))
+                except Exception:
+                    protocol, shape = "", None
+                job["state_path"] = spath
+                job["manifest_path"] = mpath
+                job["latent_meta"] = {
+                    "protocol": protocol, "shape": shape,
+                    "sha256": sha, "bytes": nbytes, "upload_status": "ok",
+                }
+            else:
+                job["latent_meta"] = {"upload_status": "failed"}
 
-    engine_payload = to_engine_payload(normalized)
-    request._body = json.dumps(engine_payload).encode()
-
-    from fastapi import HTTPException
-
-    try:
-        result = await asyncio.wait_for(
-            _video_api().create_video(request), timeout=caps.SUBMIT_TIMEOUT_S
-        )
-    except asyncio.TimeoutError:
-        registry.remove(job_id)
-        return JSONResponse(
-            status_code=422,
-            content=_validation_body(
-                "reference asset admission timed out",
-                [
-                    {
-                        "loc": ["assets"],
-                        "msg": (
-                            "reference asset download or admission did not finish "
-                            f"within {caps.SUBMIT_TIMEOUT_S:.0f}s"
-                        ),
-                        "type": "value_error",
-                    }
-                ],
-            ),
-        )
-    except HTTPException as exc:
-        registry.remove(job_id)
-        detail = str(exc.detail)
-        if exc.status_code == 429:
-            return JSONResponse(
-                status_code=429,
-                content=_error_body("upstream_exhausted", detail, status_code=429),
-            )
-        if 400 <= exc.status_code < 500:
-            return JSONResponse(
-                status_code=400, content=_error_body("user_error", detail)
-            )
-        return JSONResponse(
-            status_code=502, content=_error_body("upstream_api_error", detail)
-        )
+        job["status"] = "completed"
+        job["elapsed_s"] = round(time.time() - t0, 3)
     except Exception as exc:  # noqa: BLE001
-        registry.remove(job_id)
-        return JSONResponse(
-            status_code=502, content=_error_body("internal_error", str(exc))
+        job["status"] = "failed"
+        job["error"] = str(exc)
+        job["elapsed_s"] = round(time.time() - t0, 3)
+    finally:
+        for p in temp_files:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+async def _sweep_loop() -> None:
+    while True:
+        await asyncio.sleep(caps.SWEEP_INTERVAL_S)
+        now = time.time()
+        for job_id in list(JOBS):
+            job = JOBS[job_id]
+            ts = job.get("elapsed_s") and (job.get("completed_at") or job.get("created_at", 0))
+            anchor = job.get("completed_at") or job.get("created_at", 0)
+            if now - float(anchor or ts or now) > caps.ARTIFACT_TTL_S:
+                shutil.rmtree(os.path.join(caps.OUT_ROOT, job_id), ignore_errors=True)
+                JOBS.pop(job_id, None)
+
+
+def _ensure_sweeper() -> None:
+    """Lazily start the TTL sweeper on the first /generate (this venv's
+    FastAPI lacks add_event_handler, so no startup hook)."""
+    if getattr(_ensure_sweeper, "_started", False):
+        return
+    if not any(getattr(t, "_h3_sweeper", False) for t in _BG_TASKS):
+        task = asyncio.get_running_loop().create_task(_sweep_loop())
+        task._h3_sweeper = True
+        _BG_TASKS.add(task)
+    _ensure_sweeper._started = True
+
+
+# ── Routes (cluster ingress shape) ──
+
+
+@cluster_router.get("/health")
+async def cluster_health():
+    return {"status": "ok", "service": caps.SERVICE_NAME}
+
+
+@cluster_router.post("/generate")
+async def cluster_generate(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(422, "request body is not valid JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(422, "request body must be a JSON object")
+    extra_keys = [k for k in body if k not in _REQUEST_FIELDS]
+    if extra_keys:
+        logging.getLogger("sglang_h3_media_api").warning(
+            "generate: deleting extra business fields from request: %s",
+            sorted(extra_keys),
         )
+        body = {k: v for k, v in body.items() if k in _REQUEST_FIELDS}
+    try:
+        req = MinimaxH3Request(**body)
+    except ValidationError as e:
+        raise HTTPException(422, e.errors())
+    try:
+        req.validate_conditions()
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not any(c.role == "reference" for c in req.conditions):
+        raise HTTPException(
+            400, "task ref2va requires at least one reference condition")
 
-    engine_id = getattr(result, "id", None) or (result or {}).get("id")
-    registry.bind_engine(job_id, engine_id)
-    job = registry.get(job_id)
-    assert job is not None
-
-    headers = {
-        "X-Job-Id": job_id,
-        "Location": f"/{job_id}/status",
-        "Retry-After": "3",
+    job_id = str(uuid.uuid4())
+    JOBS[job_id] = {
+        "job_id": job_id,
+        "status": "pending",
+        "created_at": time.time(),
+        "request": req.model_dump(),
     }
-    if not background:
-        body_status, raw = await _wait_terminal(job, caps.SYNC_WAIT_S)
-        if body_status is None:
-            return JSONResponse(
-                status_code=202, content=_translate_status(job, raw), headers=headers
-            )
-        if body_status["status"] == "completed":
-            envelope = _result_envelope(job, raw or {}, str(request.base_url))
-            return JSONResponse(
-                status_code=200,
-                content=envelope,
-                headers={"X-Job-Id": job_id, "X-Elapsed-S": str(envelope["elapsed_s"])},
-            )
-        if body_status["status"] == "failed":
-            return JSONResponse(
-                status_code=502,
-                content={"error": body_status["error"]},
-                headers=headers,
-            )
-        return JSONResponse(status_code=202, content=body_status, headers=headers)
-
-    return JSONResponse(
-        status_code=202,
-        content={"job_id": job_id, "status": "pending", "model": model},
-        headers=headers,
+    _ensure_sweeper()
+    task = asyncio.create_task(_run_job(job_id, req))
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
+    return Response(
+        content=json.dumps({"job_id": job_id, "status": "pending"}),
+        status_code=202, media_type="application/json",
+        headers={"X-Job-Id": job_id, "Location": f"/{job_id}/status"},
     )
 
 
-@media_router.get("/jobs")
-async def media_list_jobs(
-    status: str | None = None, limit: int = 50, offset: int = 0
-):
-    jobs = registry.all_jobs()
-    bodies = []
-    for job in jobs:
-        raw = await _engine_raw(job.engine_id)
-        body = _translate_status(job, raw)
-        if status and body["status"] != status:
-            continue
-        bodies.append(body)
-    count = len(bodies)
-    safe_limit = max(1, min(limit, 500))
-    safe_offset = max(0, offset)
+def _get_job(job_id: str) -> dict[str, Any]:
+    job = JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    return job
+
+
+@cluster_router.get("/{job_id}/status")
+async def cluster_job_status(job_id: str):
+    job = _get_job(job_id)
     return {
-        "jobs": bodies[safe_offset : safe_offset + safe_limit],
-        "count": count,
-        "limit": safe_limit,
-        "offset": safe_offset,
+        "job_id": job_id,
+        "status": job["status"],
+        "created_at": float(job.get("created_at", 0)),
     }
 
 
-@media_router.get("/health")
-async def media_health():
+def _base_url(request: Request) -> str:
+    base = caps.PUBLIC_BASE or str(request.base_url)
+    return base if base.endswith("/") else base + "/"
+
+
+def _latent_body(job: dict[str, Any], base: str) -> dict[str, Any]:
+    meta = job.get("latent_meta")
+    if not meta:
+        return {}
+    if meta.get("upload_status") != "ok":
+        return {"upload_status": meta.get("upload_status")}
     return {
-        "api": caps.API_NAME,
-        "api_version": caps.API_VERSION,
-        "service": caps.SERVICE_NAME,
-        "modalities": list(caps.MODALITIES),
-        "models": caps.service_models(),
-        "mode": caps.MODE,
+        "url": f"{base}files/{job['job_id']}/state.safetensors",
+        "manifest_url": f"{base}files/{job['job_id']}/state.manifest.json",
+        "protocol": meta.get("protocol", ""),
+        "shape": meta.get("shape"),
+        "sha256": meta.get("sha256", ""),
+        "bytes": int(meta.get("bytes", 0)),
+        "upload_status": "ok",
     }
 
 
-@media_router.get("/media/{job_id}/artifact.mp4")
-async def media_artifact(job_id: str):
-    job = registry.get(job_id)
-    if job is None:
-        return JSONResponse(
-            status_code=404, content=_error_body("user_error", "unknown job_id")
+@cluster_router.get("/{job_id}")
+async def cluster_job_result(job_id: str, request: Request):
+    job = _get_job(job_id)
+    if job["status"] == "completed":
+        base = _base_url(request)
+        body = {
+            "job_id": job_id,
+            "status": "completed",
+            "url": f"{base}files/{job_id}/video.mp4",
+            "elapsed_s": float(job.get("elapsed_s", 0)),
+        }
+        latent = _latent_body(job, base)
+        if latent:
+            body["latent"] = latent
+        return Response(
+            content=json.dumps(body),
+            media_type="application/json",
+            headers={"X-Processing-Time-S": str(job.get("elapsed_s", ""))},
         )
-    raw = await _engine_raw(job.engine_id)
-    body = _translate_status(job, raw)
-    if body["status"] in {"failed", "cancelled"}:
-        return JSONResponse(
-            status_code=410,
-            content=_error_body(
-                "user_error", f"job {body['status']}; no artifact available"
-            ),
-        )
-    if body["status"] != "completed":
-        return JSONResponse(status_code=202, content=body)
-    completed_at = body.get("completed_at") or time.time()
-    if time.time() > completed_at + caps.ARTIFACT_TTL_S:
-        return JSONResponse(
-            status_code=410,
-            content=_error_body(
-                "user_error",
-                f"artifact expired (TTL {caps.ARTIFACT_TTL_S:.0f}s)",
-            ),
-        )
-    try:
-        return await _video_api().download_video_content(
-            video_id=job.engine_id, variant=None
-        )
-    except Exception:  # noqa: BLE001
-        return JSONResponse(
-            status_code=410,
-            content=_error_body("user_error", "artifact no longer available"),
-        )
+    if job["status"] == "failed":
+        raise HTTPException(410, job.get("error", "Unknown error"))
+    raise HTTPException(202, f"Job not complete: {job['status']}")
 
 
-@media_router.get("/{job_id}/status")
-async def media_job_status(job_id: str, request: Request):
-    job = registry.get(job_id)
-    if job is None:
-        return JSONResponse(
-            status_code=404, content=_error_body("user_error", "unknown job_id")
-        )
-    wait_raw = request.query_params.get("wait", "0")
-    try:
-        wait_s = max(0.0, min(float(wait_raw), 60.0))
-    except ValueError:
-        return JSONResponse(
-            status_code=422,
-            content=_validation_body(
-                "invalid wait parameter",
-                [{"loc": ["query", "wait"], "msg": "wait must be a number 0..60", "type": "value_error"}],
-            ),
-        )
-    body, raw = await _wait_terminal(job, wait_s)
-    if body is None:
-        body = _translate_status(job, raw)
-    return JSONResponse(content=body, headers={"X-Job-Id": job_id})
+async def _serve_artifact(job_id: str, kind: str, media_type: str, path: str):
+    job = _get_job(job_id)
+    if job["status"] == "failed":
+        raise HTTPException(410, "Job failed; no artifact available")
+    if job["status"] != "completed":
+        raise HTTPException(202, f"Job not complete: {job['status']}")
+    if not path or not os.path.isfile(path):
+        raise HTTPException(410, "artifact no longer available (expired or missing)")
+    return FileResponse(path, media_type=media_type)
 
 
-@media_router.get("/{job_id}")
-async def media_job_result(job_id: str, request: Request):
-    job = registry.get(job_id)
-    if job is None:
-        return JSONResponse(
-            status_code=404, content=_error_body("user_error", "unknown job_id")
-        )
-    raw = await _engine_raw(job.engine_id)
-    body = _translate_status(job, raw)
-    headers = {"X-Job-Id": job_id}
-    if body["status"] == "completed":
-        envelope = _result_envelope(job, raw or {}, str(request.base_url))
-        headers["X-Elapsed-S"] = str(envelope["elapsed_s"])
-        return JSONResponse(status_code=200, content=envelope, headers=headers)
-    if body["status"] in {"failed", "cancelled"}:
-        error = body.get("error") or _error_body("user_error", f"job {body['status']}")["error"]
-        return JSONResponse(status_code=410, content={"error": error}, headers=headers)
-    return JSONResponse(status_code=202, content=body, headers=headers)
+@cluster_router.get("/files/{job_id}/video.mp4")
+async def cluster_artifact_video(job_id: str):
+    return await _serve_artifact(
+        job_id, "video", "video/mp4", JOBS.get(job_id, {}).get("file_path", ""))
 
 
-@media_router.delete("/{job_id}")
-async def media_job_cancel(job_id: str):
-    job = registry.get(job_id)
-    if job is None:
-        return JSONResponse(
-            status_code=404, content=_error_body("user_error", "unknown job_id")
-        )
-    raw = await _engine_raw(job.engine_id)
-    engine_status = _engine_status(raw)
-    if job.cancelled or engine_status in {"completed", "failed", "cancelled"}:
-        return JSONResponse(
-            status_code=409,
-            content=_error_body(
-                "user_error",
-                f"job already in terminal state ({engine_status})",
-                status_code=409,
-            ),
-        )
-    try:
-        await _video_api().delete_video(video_id=job.engine_id)
-    except Exception:  # noqa: BLE001
-        pass
-    registry.mark_cancelled(job_id)
-    return {"job_id": job_id, "status": "cancelled"}
+@cluster_router.get("/files/{job_id}/state.safetensors")
+async def cluster_artifact_state(job_id: str):
+    return await _serve_artifact(
+        job_id, "state", "application/octet-stream",
+        JOBS.get(job_id, {}).get("state_path", ""))
 
+
+@cluster_router.get("/files/{job_id}/state.manifest.json")
+async def cluster_artifact_manifest(job_id: str):
+    return await _serve_artifact(
+        job_id, "manifest", "application/json",
+        JOBS.get(job_id, {}).get("manifest_path", ""))
+
+
+# ── API key middleware (local addition, unchanged from 2026-11-19 morning) ──
+
+
+class ApiKeyMiddleware:
+    """Require a static API key on every route except health probes and CORS
+    preflights. Enabled only when MEDIA_API_KEY is set."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "").rstrip("/") or "/"
+        if (
+            scope.get("method") == "OPTIONS"
+            or path in caps.AUTH_EXEMPT_PATHS
+            or any(path.startswith(p.rstrip("/")) for p in caps.AUTH_EXEMPT_PREFIXES)
+        ):
+            await self.app(scope, receive, send)
+            return
+        headers = {
+            k.decode("latin-1").lower(): v.decode("latin-1")
+            for k, v in scope.get("headers", [])
+        }
+        presented = ""
+        auth = headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            presented = auth[7:].strip()
+        if not presented:
+            presented = headers.get("x-api-key", "").strip()
+        if presented and secrets.compare_digest(presented, caps.API_KEY):
+            await self.app(scope, receive, send)
+            return
+        body = json.dumps(
+            {
+                "error": {
+                    "type": "user_error",
+                    "message": "invalid or missing API key",
+                    "status_code": 401,
+                }
+            }
+        ).encode()
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 401,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"www-authenticate", b'Bearer realm="media"'),
+                    (b"content-length", str(len(body)).encode()),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+
+# ── Installation: strip engine built-ins that would shadow these routes ──
+
+_LEGACY_COMPAT_PATHS = frozenset({"/generate", "/{job_id}", "/{job_id}/status"})
 
 _STRIP_ROUTES = frozenset(
     {
@@ -440,11 +576,10 @@ _STRIP_ROUTES = frozenset(
         ("GET", "/health"),
         ("GET", "/{job_id}"),
         ("GET", "/{job_id}/status"),
+        ("GET", "/jobs"),
+        ("DELETE", "/{job_id}"),
     }
 )
-
-
-_LEGACY_COMPAT_PATHS = frozenset({"/generate", "/{job_id}", "/{job_id}/status"})
 
 
 def _strip_child_routes(router) -> int:
@@ -462,7 +597,7 @@ def _strip_child_routes(router) -> int:
     return removed
 
 
-def install_media_routes(app) -> None:
+def install_cluster_routes(app) -> None:
     import logging
 
     logger = logging.getLogger("sglang_h3_media_api")
@@ -483,10 +618,10 @@ def install_media_routes(app) -> None:
             continue
         kept_top.append(route)
     app.router.routes[:] = kept_top
-    app.include_router(media_router)
+    app.include_router(cluster_router)
     logger.warning(
-        "h3_media_api installed: removed legacy containers=%s stripped child routes=%d "
-        "media routes appended",
+        "h3 cluster-shaped routes installed: removed legacy containers=%s "
+        "stripped child routes=%d",
         removed_containers,
         removed_children,
     )
@@ -494,5 +629,17 @@ def install_media_routes(app) -> None:
 
 def wrap_create_app(original_fn, server_args):
     app = original_fn(server_args)
-    install_media_routes(app)
+    if not os.environ.get("MEDIA_ENGINE_BASE"):
+        port = getattr(server_args, "port", None)
+        if port:
+            caps.ENGINE_BASE = f"http://127.0.0.1:{port}"
+    install_cluster_routes(app)
+    if caps.API_KEY:
+        app.add_middleware(ApiKeyMiddleware)
+        import logging
+
+        logging.getLogger("sglang_h3_media_api").warning(
+            "api key auth enabled: exempt=%s (MEDIA_API_KEY set)",
+            sorted(caps.AUTH_EXEMPT_PATHS),
+        )
     return app
