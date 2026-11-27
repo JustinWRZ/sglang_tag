@@ -98,11 +98,12 @@ curl -sS http://127.0.0.1:30314/v1/videos/<id>/content -o out.mp4
 
 ## （可选）media v1 协议端点
 
-安装 `sglang-h3-media-api` wheel（已包含在 v0.3.2 全量 zip 中，亦可从 Release 单独下载或 `python tools/build_packages.py` 同源构建）并加入 `SGLANG_PLUGINS` 列表（插件名 `h3_media_api`），即获得统一 media 协议：
+安装 `sglang-h3-media-api` wheel（已包含在 v0.3.2+ 全量 zip 中，亦可从 Release 单独下载或 `python tools/build_packages.py` 同源构建）并加入 `SGLANG_PLUGINS` 列表（插件名 `h3_media_api`），即获得统一 media 协议。v0.3.3 起 **media v1 完整合同与 latent 归档并入引擎自身端口**（原独立 `:30119 h3-latent` 服务退役），与 cluster 入口形状双合同共存、按请求形状分发：
 
-- `POST /generate`（严格校验 422/幂等 409/202 受理）、`GET /{job_id}/status`（支持 `?wait=0..60` 长轮询）、`GET /{job_id}`（B.5 结果信封，进行中 202/失败 410）、`DELETE /{job_id}`、`GET /jobs`、`GET /health`（media 信封，覆盖引擎原生）
+- media v1：`POST /generate`（严格校验 422/幂等 409/202 受理）、`GET /{job_id}/status`（支持 `?wait=0..60` 长轮询）、`GET /{job_id}`（B.5 结果信封 + `extra.latent_id`，进行中 202/失败 410）、`DELETE /{job_id}`、`GET /jobs`、`GET /health`（media 信封）、`/media-files/*`、`/media-state/*`、`/v1/prefixes`、`/v1/jobs/{id}/latent`、`/v1/prefix-files/*`、`GET /healthz`
+- cluster 形状（ray 入口 parity）：`POST /generate`（MinimaxH3Request）、`GET /{job_id}/status`、`GET /{job_id}`、`GET /files/*`
+- 环境变量：cluster 侧 `MEDIA_API_KEY`/`MEDIA_OUT_ROOT`/`MEDIA_ARTIFACT_TTL_S`/…；media v1/latent 侧 `H3_LATENT_TOKEN`（**必填**，缺失引擎拒启）/`H3_LATENT_ROOT`/`H3_LATENT_RETENTION_DAYS`/`H3_LATENT_PREFIX_HOURS`/`H3_LATENT_INTERNAL_URL`/`H3_MEDIA_ENGINE_URL`/`H3_MEDIA_PUBLIC_URL`
 - 支持范围与全部拒绝信息以 `packages/media_api/sglang_h3_media_api/capabilities.py` 为唯一事实源（文档见该包 README）
-- 环境变量：`MEDIA_SERVICE_NAME` / `MEDIA_MODELS` / `MEDIA_DEFAULT_BACKGROUND` / `MEDIA_SYNC_WAIT_S` / `MEDIA_SUBMIT_TIMEOUT_S` / `MEDIA_ARTIFACT_TTL_S`
 
 ## 注意
 

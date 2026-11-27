@@ -1,4 +1,5 @@
-"""Cluster-entry-shaped HTTP facade (minimax_h3 @ :8000/minimax_h3 parity).
+"""Cluster-entry-shaped HTTP facade (minimax_h3 @ :8000/minimax_h3 parity)
++ media v1 B.1-B.7 full contract (merged from the standalone :30119 layer).
 
 2026-11-19 rewrite: mirrors the ray cluster ingress API shape —
 POST /generate (MinimaxH3Request), GET /{job_id}/status (3 fields),
@@ -8,6 +9,13 @@ implementation: asset downloads -> engine-native /v1/videos over localhost
 self-HTTP -> poll -> serve artifacts from local disk via /files/... urls.
 Media-v1 facade is retired; backups: *.bak_clustermode (media+auth version).
 API key middleware (local addition) is retained.
+
+2026-11-27: media v1 contract re-enters through media_v1_routes (mounted on
+this same app, BEFORE the cluster router): POST /generate with media-v1
+shape, hex32 /{job_id} family, /jobs, signed /media-files/ + /media-state/,
+latent native routes. Shared paths dispatch by request shape; cluster
+branches enforce MEDIA_API_KEY in-handler (middleware exempts dispatch
+paths), engine-native routes (e.g. /v1/videos) stay behind the middleware.
 """
 
 from __future__ import annotations
@@ -377,6 +385,14 @@ async def cluster_generate(request: Request):
         raise HTTPException(422, "request body is not valid JSON")
     if not isinstance(body, dict):
         raise HTTPException(422, "request body must be a JSON object")
+    return await cluster_generate_core(body, request)
+
+
+async def cluster_generate_core(body: dict, request: Request) -> Response:
+    """cluster 形态 /generate 核心——media v1 分发层（media_v1_routes）与本
+    路由共用。分发路径不受 ApiKeyMiddleware 保护，鉴权在此强制。"""
+    from .media_v1_routes import _require_cluster_key
+    _require_cluster_key(request)
     extra_keys = [k for k in body if k not in _REQUEST_FIELDS]
     if extra_keys:
         logging.getLogger("sglang_h3_media_api").warning(
@@ -422,7 +438,9 @@ def _get_job(job_id: str) -> dict[str, Any]:
 
 
 @cluster_router.get("/{job_id}/status")
-async def cluster_job_status(job_id: str):
+async def cluster_job_status(job_id: str, request: Request):
+    from .media_v1_routes import _require_cluster_key
+    _require_cluster_key(request)
     job = _get_job(job_id)
     return {
         "job_id": job_id,
@@ -455,6 +473,8 @@ def _latent_body(job: dict[str, Any], base: str) -> dict[str, Any]:
 
 @cluster_router.get("/{job_id}")
 async def cluster_job_result(job_id: str, request: Request):
+    from .media_v1_routes import _require_cluster_key
+    _require_cluster_key(request)
     job = _get_job(job_id)
     if job["status"] == "completed":
         base = _base_url(request)
@@ -527,6 +547,7 @@ class ApiKeyMiddleware:
             scope.get("method") == "OPTIONS"
             or path in caps.AUTH_EXEMPT_PATHS
             or any(path.startswith(p.rstrip("/")) for p in caps.AUTH_EXEMPT_PREFIXES)
+            or any(pattern.fullmatch(path) for pattern in caps.AUTH_EXEMPT_PATTERNS)
         ):
             await self.app(scope, receive, send)
             return
@@ -629,10 +650,19 @@ def install_cluster_routes(app) -> None:
 
 def wrap_create_app(original_fn, server_args):
     app = original_fn(server_args)
-    if not os.environ.get("MEDIA_ENGINE_BASE"):
+    self_base = os.environ.get("MEDIA_ENGINE_BASE")
+    if not self_base:
         port = getattr(server_args, "port", None)
         if port:
-            caps.ENGINE_BASE = f"http://127.0.0.1:{port}"
+            self_base = f"http://127.0.0.1:{port}"
+            caps.ENGINE_BASE = self_base
+    # media v1 完整合同（原 :30119 h3-latent 层）并入引擎端口：facade 初始化
+    # （配置无效即抛错、引擎拒启）→ 异常兜底 → 路由挂载（必须先于 cluster 路由，
+    # 分发层优先匹配）→ cluster 门面安装。
+    from . import media_v1_routes
+    media_v1_routes.init_media_facade(self_base or "")
+    media_v1_routes.register_exception_handlers(app)
+    app.include_router(media_v1_routes.media_router)
     install_cluster_routes(app)
     if caps.API_KEY:
         app.add_middleware(ApiKeyMiddleware)

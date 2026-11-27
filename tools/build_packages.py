@@ -9,8 +9,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "packages" / "dist"
 NATIVE = ROOT / "packages" / "native"
-# Seven setuptools packages. The nine release wheels come from three places:
-#   1. the 7 packages listed here (core + six feature plugins)
+# Eight setuptools packages. The ten release wheels come from three places:
+#   1. the 8 packages listed here (core + six feature plugins + media_api)
 #   2. + sglang_h3_native   (Rust core, built by maturin in main() below)
 #   3. + sglang-h3-compat   (repo-root meta bundle, appended to targets in main())
 PACKAGES = (
@@ -21,6 +21,7 @@ PACKAGES = (
     "packages/low_memory",
     "packages/nvenc",
     "packages/audio",
+    "packages/media_api",
 )
 
 
@@ -90,7 +91,7 @@ def main() -> int:
 
     wheels = sorted(path.name for path in DIST.glob("*.whl"))
     print(f"\nbuilt {len(wheels)} wheels into {DIST} "
-          f"(7 setuptools + 1 native/maturin + 1 root meta bundle = 9):")
+          f"(8 setuptools + 1 native/maturin + 1 root meta bundle = 10):")
     for wheel in wheels:
         print(f"  {wheel}")
     return 0
