@@ -618,6 +618,39 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual([item["job_id"] for item in listing["jobs"]], [job_c])
         self.assertGreaterEqual(call("/jobs")["count"], 3)
 
+    def test_wrap_assembly_survives_cluster_strip(self):
+        """回归：wrap_create_app 装配序（include media → install_cluster_routes）。
+        FastAPI 0.162 的 include_router 产生带 original_router 的整体对象，
+        install_cluster_routes 的 legacy 容器剥离（issubset 判定）曾把同样提供
+        /generate、/{job_id}、/{job_id}/status 的 media 路由表整个误删。"""
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from sglang_h3_media_api import routes as cluster_routes
+
+        module = _restart_facade({
+            "H3_LATENT_TOKEN": TOKEN,
+            "H3_LATENT_ROOT": str(self.store.root),
+            "H3_LATENT_INTERNAL_URL": "http://127.0.0.1:1",
+            "H3_MEDIA_PUBLIC_URL": None, "H3_MEDIA_ENGINE_URL": None,
+            "MEDIA_API_KEY": None,
+        })
+        app = FastAPI()
+        module.register_exception_handlers(app)
+        app.include_router(module.media_router)
+        cluster_routes.install_cluster_routes(app)
+        client = TestClient(app)
+        self.assertEqual(client.get("/healthz").status_code, 200)
+        body = client.get("/health").json()
+        self.assertEqual(body["api"], "media")
+        self.assertEqual(body["status"], "ok")
+        # media 路由表必须存活且先于 cluster 路由匹配。
+        routers = [getattr(r, "original_router", None) for r in app.router.routes]
+        self.assertIn(None, routers)
+        media_mounts = [r for r in routers if r is not None
+                        and getattr(r, "is_media_v1_router", False)]
+        self.assertEqual(len(media_mounts), 1)
+
     def test_dual_contract_dispatch_and_cluster_key(self):
         """分发合同：cluster 形状体/uuid 作业路由到 cluster 门面（进程内委派），
         并在分发路径上强制 MEDIA_API_KEY（middleware 豁免由处理器内鉴权补偿）。"""

@@ -628,6 +628,10 @@ def install_cluster_routes(app) -> None:
     for route in list(app.router.routes):
         inner = getattr(route, "original_router", None)
         if inner is not None and hasattr(inner, "routes"):
+            # media v1 路由表（含 /generate、/{job_id} 家族，issubset 会误中）——保留。
+            if getattr(inner, "is_media_v1_router", False):
+                kept_top.append(route)
+                continue
             paths = {getattr(r, "path", None) for r in inner.routes}
             if paths and _LEGACY_COMPAT_PATHS.issubset(paths):
                 removed_containers.append(

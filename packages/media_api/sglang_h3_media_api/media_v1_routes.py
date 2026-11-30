@@ -45,6 +45,10 @@ from .media_v1 import (
 logger = logging.getLogger("sglang_h3_media_api")
 
 media_router = APIRouter()
+# FastAPI 0.162 的 include_router 产生带 original_router 的 _IncludedRouter 整体对象；
+# routes.install_cluster_routes 的 legacy 容器剥离按 issubset(paths) 判定，会把同样
+# 提供 /generate、/{job_id}、/{job_id}/status 的本路由表误删——标记位使其免于误判。
+media_router.is_media_v1_router = True
 
 # ── facade 单例（wrap_create_app 时以引擎自身端口初始化） ──
 
