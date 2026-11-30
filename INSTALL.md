@@ -38,12 +38,13 @@ GITEA_COMPAT_RELEASE=<internal gitea sglang_compat release download base>
 git clone -b plugin-standalone "$GITEA_COMPAT_URL" h3_plugins
 cd h3_plugins
 mkdir -p dist
-curl -fL -O "$GITEA_COMPAT_RELEASE/sglang-h3-compat-0.3.2-wheels.zip"
-unzip sglang-h3-compat-0.3.2-wheels.zip -d .
+curl -fL -O "$GITEA_COMPAT_RELEASE/sglang-h3-compat-0.3.3-wheels.zip"
+unzip sglang-h3-compat-0.3.3-wheels.zip -d .
 curl -fL -o dist/sageattention-2.2.0-cp312-cp312-linux_x86_64.whl \
   "$GITEA_COMPAT_RELEASE/sageattention-2.2.0-cp312-cp312-linux_x86_64.whl"
 
-# 公共替代渠道：GitHub Release（v0.3.2 = 全量快照：zip 含全部 10 个插件 wheel + sageattention 单发）
+# 公共替代渠道：GitHub Release（全量快照：zip 含全部 10 个插件 wheel + sageattention 单发）。
+# 注意：v0.3.3 当前仅内网 Gitea；GitHub 通道同步 v0.3.3 后此渠道即恢复等效可用。
 # https://github.com/JustinWRZ/sglang_tag/releases
 
 VENV=<步骤1中sglang目录>/venv    # 绝对路径
@@ -51,7 +52,7 @@ uv pip install --python $VENV/bin/python --find-links dist sglang-h3-compat sgla
 uv pip install --python $VENV/bin/python --find-links dist sageattention==2.2.0
 ```
 
-插件 wheel 唯一分发渠道是 Gitea Release `v0.3.1`；`packages/dist/` 是本地构建产物，不在 git 里。
+插件 wheel 唯一分发渠道是 Gitea Release `v0.3.3`；`packages/dist/` 是本地构建产物，不在 git 里。
 
 ## 步骤 3：启动
 
@@ -98,7 +99,7 @@ curl -sS http://127.0.0.1:30314/v1/videos/<id>/content -o out.mp4
 
 ## （可选）media v1 协议端点
 
-安装 `sglang-h3-media-api` wheel（已包含在 v0.3.2+ 全量 zip 中，亦可从 Release 单独下载或 `python tools/build_packages.py` 同源构建）并加入 `SGLANG_PLUGINS` 列表（插件名 `h3_media_api`），即获得统一 media 协议。v0.3.3 起 **media v1 完整合同与 latent 归档并入引擎自身端口**（原独立 `:30119 h3-latent` 服务退役），与 cluster 入口形状双合同共存、按请求形状分发：
+安装 `sglang-h3-media-api` wheel（已包含在 v0.3.3 全量 zip 中，亦可从 Release 单独下载或 `python tools/build_packages.py` 同源构建）并加入 `SGLANG_PLUGINS` 列表（插件名 `h3_media_api`），即获得统一 media 协议。v0.3.3 起 **media v1 完整合同与 latent 归档并入引擎自身端口**（原独立 `:30119 h3-latent` 服务退役），与 cluster 入口形状双合同共存、按请求形状分发：
 
 - media v1：`POST /generate`（严格校验 422/幂等 409/202 受理）、`GET /{job_id}/status`（支持 `?wait=0..60` 长轮询）、`GET /{job_id}`（B.5 结果信封 + `extra.latent_id`，进行中 202/失败 410）、`DELETE /{job_id}`、`GET /jobs`、`GET /health`（media 信封）、`/media-files/*`、`/media-state/*`、`/v1/prefixes`、`/v1/jobs/{id}/latent`、`/v1/prefix-files/*`、`GET /healthz`
 - cluster 形状（ray 入口 parity）：`POST /generate`（MinimaxH3Request）、`GET /{job_id}/status`、`GET /{job_id}`、`GET /files/*`

@@ -84,17 +84,18 @@ The SGLang 0.5.22 x86-64 wheel uses the `manylinux_2_34` platform tag. Use a hos
 | `sglang-h3-low-memory` | `h3_low_memory` | 32GB memory behavior |
 | `sglang-h3-nvenc` | `h3_nvenc` | h264_nvenc output |
 | `sglang-h3-audio-loudness` | `h3_audio_loudness` | audio loudness normalization |
+| `sglang-h3-media-api` | `h3_media_api` | **engine-port facade**: media v1 B.1-B.7 full contract + cluster ingress shape + latent archive (see `packages/media_api/README.md`) |
 | `sglang-h3-compat` | none | full bundle |
 
 `h3_denoise_compat` and `h3_state_export` automatically register the request adapter when request fields are enabled. If all feature packages are installed, each target still receives exactly one hook.
 
 ## Package map (source → wheel)
 
-Eight source packages produce nine wheels: the repo-root meta bundle is a package of its own.
+Nine source packages produce ten wheels: the repo-root meta bundle is a package of its own.
 
 | Wheel (0.3.0) | Source | Contents |
 |---|---|---|
-| `sglang-h3-compat` | repo root `pyproject.toml` + `sglang_h3_compat_bundle/` | Meta bundle: `__version__` only, no logic; depends on the six feature plugins |
+| `sglang-h3-compat` | repo root `pyproject.toml` + `sglang_h3_compat_bundle/` | Meta bundle: `__version__` only, no logic; depends on the six engine-feature plugins |
 | `sglang-h3-compat-core` | `packages/core/` | All real Python hooks: package `sglang_h3_compat` (13 modules — `registration`, `er_sde`, `sigma_schedule`, `state_export`, `request_lowering`, `nvenc`, `memory_compat`, …) |
 | `sglang-h3-denoise-compat` | `packages/denoise/` | Thin register shell (`register()` → core `register_denoise_compat`) + plugin entry-point |
 | `sglang-h3-request-fields` | `packages/request_fields/` | Same shell pattern |
@@ -102,9 +103,10 @@ Eight source packages produce nine wheels: the repo-root meta bundle is a packag
 | `sglang-h3-low-memory` | `packages/low_memory/` | Same shell pattern |
 | `sglang-h3-nvenc` | `packages/nvenc/` | Same shell pattern |
 | `sglang-h3-audio-loudness` | `packages/audio/` | Same shell pattern |
+| `sglang-h3-media-api` | `packages/media_api/` | Media v1 full contract + cluster ingress + latent archive on the engine port (package `sglang_h3_media_api`; standalone logic, not a core shell — see its README) |
 | `sglang-h3-native` | `packages/native/` (Cargo + `src/`) | Rust core, compiled by maturin into `sglang_h3_native.abi3.so` |
 
-SGLang discovers plugins through the `sglang.multimodal_gen.plugins` entry-points declared in each feature wheel's `pyproject.toml`; the implementations they call live in `sglang-h3-compat-core`. Only the six feature wheels are loaded via `SGLANG_PLUGINS`; bundle/core/native are dependency infrastructure. Rebuild everything with `python tools/build_packages.py` (output lands in `packages/dist/`, untracked).
+SGLang discovers plugins through the `sglang.multimodal_gen.plugins` entry-points declared in each feature wheel's `pyproject.toml`; the implementations they call live in `sglang-h3-compat-core` (media-api is self-contained). Only the seven feature wheels are loaded via `SGLANG_PLUGINS`; bundle/core/native are dependency infrastructure. Rebuild everything with `python tools/build_packages.py` (output lands in `packages/dist/`, untracked).
 
 ## Release convention
 
@@ -114,7 +116,7 @@ Each release tag (`vX.Y.Z`) is a **full snapshot** of the current latest wheels:
 
 ### From the internal Gitea repository
 
-Clone the plugin repository for the source; all prebuilt wheels — the nine plugin wheels (in the `sglang-h3-compat-0.3.1-wheels.zip` archive) and the third-party `sageattention-2.2.0` kernel wheel (PyPI has no 2.x) — are attached to the internal Gitea Release. Internal users set `GITEA_COMPAT_URL` to the repository clone URL and `GITEA_COMPAT_RELEASE` to the release download base:
+Clone the plugin repository for the source; all prebuilt wheels — the ten plugin wheels (in the `sglang-h3-compat-0.3.3-wheels.zip` archive) and the third-party `sageattention-2.2.0` kernel wheel (PyPI has no 2.x) — are attached to the internal Gitea Release. Internal users set `GITEA_COMPAT_URL` to the repository clone URL and `GITEA_COMPAT_RELEASE` to the release download base:
 
 ```bash
 GITEA_COMPAT_URL=<internal gitea sglang_compat clone url>
@@ -122,15 +124,15 @@ GITEA_COMPAT_RELEASE=<internal gitea sglang_compat release download base>
 git clone "$GITEA_COMPAT_URL"
 ```
 
-Public readers without access to the internal Gitea can build all nine wheels from this source tree with `python tools/build_packages.py`.
+Public readers without access to the internal Gitea can build all ten wheels from this source tree with `python tools/build_packages.py`.
 
 ### From the internal Gitea Release archive
 
 Download the complete wheel archive:
 
 ```bash
-curl -fL -O "$GITEA_COMPAT_RELEASE/sglang-h3-compat-0.3.1-wheels.zip"
-unzip sglang-h3-compat-0.3.1-wheels.zip
+curl -fL -O "$GITEA_COMPAT_RELEASE/sglang-h3-compat-0.3.3-wheels.zip"
+unzip sglang-h3-compat-0.3.3-wheels.zip
 pip install --no-index --find-links ./dist sglang-h3-compat
 ```
 
@@ -162,7 +164,7 @@ To filter installed plugins:
 ```bash
 SGLANG_PLUGINS=h3_denoise_compat
 SGLANG_PLUGINS=h3_state_export
-SGLANG_PLUGINS=h3_request_fields,h3_denoise_compat,h3_state_export,h3_low_memory,h3_nvenc,h3_audio_loudness
+SGLANG_PLUGINS=h3_request_fields,h3_denoise_compat,h3_state_export,h3_low_memory,h3_nvenc,h3_audio_loudness,h3_media_api
 ```
 
 ## Request fields
@@ -189,7 +191,8 @@ Rust validates and prepares the schedules; Python forwards the resulting values 
 
 ```bash
 MINIMAX_H3_VAE_ENCODE_DTYPE=bf16 \
-SGLANG_PLUGINS=h3_request_fields,h3_denoise_compat,h3_state_export,h3_low_memory,h3_nvenc,h3_audio_loudness \
+SGLANG_PLUGINS=h3_request_fields,h3_denoise_compat,h3_state_export,h3_low_memory,h3_nvenc,h3_audio_loudness,h3_media_api \
+H3_LATENT_TOKEN=<≥32-char random secret> \
 sglang serve \
   --model-type diffusion \
   --model-path /path/to/minimax-h3 \
@@ -202,6 +205,8 @@ sglang serve \
   --dit-layerwise-offload \
   --layerwise-offload-components dit text_encoder image_encoder vae
 ```
+
+`h3_media_api` mounts the full media v1 + latent contract on the server port; `H3_LATENT_TOKEN` is mandatory when it is enabled (fail-fast at startup). Other media-api knobs (`H3_LATENT_ROOT`, `H3_MEDIA_PUBLIC_URL`, `MEDIA_API_KEY`, …) are documented in `packages/media_api/README.md`.
 
 SageAttention is not bundled. Install a compatible SageAttention build separately when the old attention performance and behavior are required.
 
@@ -287,10 +292,19 @@ Rust is checked with Cargo. Python tests live in `packages/core/tests` and cover
 - NVENC command construction
 - continuation report generation
 
+`packages/media_api/tests` cover the engine-port contract end-to-end (no model/GPU
+required; a fake cluster engine drives the full chain): tensor contracts and
+idempotency, signed pickup routes, the media v1 B.1-B.7 lifecycle with in-band
+delivery crop (real ffmpeg), dual-contract dispatch with in-handler auth, and the
+`wrap_create_app` assembly order.
+
 ```bash
 cd packages/native
 cargo test
 
 cd ../..
 PYTHONPATH=packages/core python -m unittest discover -s packages/core/tests -v
+
+# media v1 contract suite — needs an interpreter with fastapi/uvicorn (e.g. the sglang venv)
+cd packages/media_api && <sglang-venv>/bin/python -m unittest discover -s tests -v
 ```
